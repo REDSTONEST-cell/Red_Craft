@@ -349,7 +349,9 @@ impl Downloader {
 
         // 已经存在的文件先在一个后台线程里集中检查（大小，以及校验记录）：
         // 启动前补全文件时几千个文件绝大多数都在，逐个创建异步任务再切换到阻塞线程池读取文件信息要慢得多
-        let tasks = self.skip_present(tasks, &counters, cancel).await?;
+        let mut tasks = self.skip_present(tasks, &counters, cancel).await?;
+        // 大文件先开始（来自 v1.1.22）：避免清单尾部的大文件到最后才下载，拖慢收尾
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.size.unwrap_or(0)));
 
         let semaphore = Arc::new(Semaphore::new(self.concurrency));
         let mut set = JoinSet::new();
@@ -494,7 +496,7 @@ impl Downloader {
                 // 最后一次尝试不再因为缓慢而中断，网络本身很慢时至少能下完
                 let last_try = attempt + 1 == self.retries && i + 1 == candidates.len();
                 let result = self
-                    .download_single(url, task, counters, cancel, &written, &mut counted_total, can_switch, !last_try, single)
+                    .download_single(url, &candidates[i + 1..], task, counters, cancel, &written, &mut counted_total, can_switch, !last_try, single)
                     .await;
                 match result {
                     Ok(()) => return Ok(()),
@@ -529,6 +531,7 @@ impl Downloader {
     async fn download_single(
         &self,
         url: &str,
+        alternates: &[String],
         task: &DownloadTask,
         counters: &Arc<Counters>,
         cancel: &CancelToken,
@@ -549,7 +552,7 @@ impl Downloader {
                 counters.total_bytes.fetch_add(size, Ordering::Relaxed);
                 *counted_total = size;
             }
-            if self.download_segmented(url, task, size, counters, cancel, written).await? {
+            if self.download_segmented(url, alternates, can_switch, task, size, counters, cancel, written).await? {
                 return Ok(());
             }
             log::info!("{url} 不支持可靠的分段下载，改用顺序下载");
@@ -729,8 +732,14 @@ const SLOW_MIN_REMAINING: u64 = 512 * 1024;
 // 4MB 以上的文件预先切成约 8MB 的分段，最多 8 个连接同时下载；所有连接（含小文件）共用同一个连接池。
 // 分段 15 秒收不到数据、或下载 8 秒后速度明显低于其他分段时断开重连，剩余部分足够大时再对半拆开。
 
-/// 不小于这个大小的文件才分段下载。
-const SEGMENT_FILE_MIN: u64 = 4 * 1024 * 1024;
+/// 不小于这个大小的文件才分段下载（小于 8MB 的文件先用一个连接，慢时再由空闲连接分担）。
+const SEGMENT_FILE_MIN: u64 = 1024 * 1024;
+/// 空闲连接分担其他分段：平均每个连接低于这个速度（字节/秒）才分担，网络很快时一个连接就能跑满带宽。
+const STEAL_BELOW_PER_CONN: f64 = 1.5 * 1024.0 * 1024.0;
+/// 剩余不少于这个大小的分段才分出一半。
+const STEAL_MIN_REMAINING: u64 = 512 * 1024;
+/// 两次分担之间至少间隔这么久，让新连接先测出速度。
+const STEAL_INTERVAL: Duration = Duration::from_millis(300);
 /// 预先切分的目标分段大小。
 const SEGMENT_TARGET: u64 = 8 * 1024 * 1024;
 /// 预先切分的最多分段数，重连拆分后最多到它的两倍。
@@ -820,6 +829,38 @@ struct Session {
     /// 最近完成的分段的速度（尾段已没有其他连接时用作比较基准）
     completed: std::collections::VecDeque<f64>,
     failure: Option<CoreError>,
+    /// 下载源：当前源与后面可以换用的源
+    sources: Vec<String>,
+    /// 正在使用的下载源
+    current: usize,
+    /// 正在下载的分段：分段 → (已收到的位置, 终点（含）)；终点可能被空闲连接分走后半段而提前
+    active: HashMap<usize, (u64, u64)>,
+    last_steal: Option<Instant>,
+}
+
+impl Session {
+    /// 队列空了而连接空闲时，把最慢的正在下载的分段剩余部分分出后一半（参照 v1.1.22 的动态拆分）。
+    fn steal(&mut self) -> Option<Segment> {
+        if self.last_steal.is_some_and(|t| t.elapsed() < STEAL_INTERVAL) {
+            return None;
+        }
+        let fresh: Vec<f64> = self.rates.values().filter(|(_, at)| at.elapsed() <= Duration::from_secs(2)).map(|(r, _)| *r).collect();
+        if fresh.is_empty() || fresh.iter().sum::<f64>() / fresh.len() as f64 >= STEAL_BELOW_PER_CONN {
+            return None;
+        }
+        let (&id, &(pos, end)) = self
+            .active
+            .iter()
+            .filter(|(id, (pos, end))| self.rates.contains_key(id) && (end + 1).saturating_sub(*pos) >= STEAL_MIN_REMAINING)
+            .max_by_key(|(_, (pos, end))| (end + 1).saturating_sub(*pos))?;
+        let mid = pos + (end + 1 - pos) / 2;
+        self.active.insert(id, (pos, mid - 1));
+        let new = Segment { id: self.next_id, start: mid, end, downloaded: 0, failures: 0 };
+        self.next_id += 1;
+        self.outstanding += 1;
+        self.last_steal = Some(Instant::now());
+        Some(new)
+    }
 }
 
 /// 分段下载中不可恢复、需要整个文件换源或改用顺序下载的情况。
@@ -830,13 +871,18 @@ enum SegmentError {
     Retry(CoreError),
     /// 换源也没用或已取消
     Fatal(CoreError),
+    /// 整个文件换用了下一个下载源，分段从断点改用新源继续
+    Switched,
 }
 
 impl Downloader {
     /// 按分段下载 `url`；返回 `Ok(false)` 表示服务器不支持分段，应改用顺序下载。
+    #[allow(clippy::too_many_arguments)]
     async fn download_segmented(
         &self,
         url: &str,
+        alternates: &[String],
+        can_switch: bool,
         task: &DownloadTask,
         size: u64,
         counters: &Arc<Counters>,
@@ -849,7 +895,8 @@ impl Downloader {
             f.set_len(size).await.at(&part)?;
         }
         let segments = initial_segments(size);
-        let workers = segments.len().min(SEGMENT_CONNECTIONS);
+        // 每个文件最多 8 个连接：多出的连接先空闲，有分段变慢时分担它的后半段
+        let workers = SEGMENT_CONNECTIONS;
         let session = Arc::new(std::sync::Mutex::new(Session {
             outstanding: segments.len(),
             next_id: segments.len(),
@@ -858,6 +905,7 @@ impl Downloader {
                 .enumerate()
                 .map(|(id, (start, end))| Segment { id, start, end, downloaded: 0, failures: 0 })
                 .collect(),
+            sources: std::iter::once(url.to_string()).chain(alternates.iter().cloned()).collect(),
             ..Session::default()
         }));
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -867,12 +915,42 @@ impl Downloader {
             let this = self.clone();
             let (session, wake, no_ranges, counters, cancel, written) =
                 (session.clone(), wake.clone(), no_ranges.clone(), counters.clone(), cancel.clone(), written.clone());
-            let (url, part) = (url.to_string(), part.clone());
+            let part = part.clone();
             set.spawn(async move {
-                this.segment_worker(&url, &part, &session, &wake, &no_ranges, &counters, &cancel, &written).await
+                this.segment_worker(&part, &session, &wake, &no_ranges, &counters, &cancel, &written).await
             });
         }
-        while set.join_next().await.is_some() {}
+        // 自动模式下官方源整体很慢（所有连接都慢，分段之间比不出快慢）时，剩余部分换用镜像继续，
+        // 已下载的分段保留；之后的文件也优先使用镜像
+        let mut window = (Instant::now(), written.load(Ordering::Relaxed));
+        loop {
+            tokio::select! {
+                joined = set.join_next() => if joined.is_none() { break },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    if !can_switch || self.http.limiter().rate() > 0 || window.0.elapsed().as_secs_f64() < SLOW_CHECK_AFTER {
+                        continue;
+                    }
+                    let now = written.load(Ordering::Relaxed);
+                    let speed = now.saturating_sub(window.1) as f64 / window.0.elapsed().as_secs_f64();
+                    window = (Instant::now(), now);
+                    let switched = {
+                        let mut s = session.lock().expect("segment session");
+                        let per_conn = speed / s.rates.len().max(1) as f64;
+                        if s.current == 0 && s.sources.len() > 1 && size.saturating_sub(now) > SLOW_MIN_REMAINING && per_conn < SLOW_SPEED {
+                            s.current = 1;
+                            log::info!("{url} 下载缓慢（每个连接约 {:.0} KB/s），剩余部分换用 {}", per_conn / 1024.0, s.sources[1]);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if switched {
+                        self.http.mark_official_slow();
+                        wake.notify_waiters();
+                    }
+                }
+            }
+        }
 
         let failure = session.lock().expect("segment session").failure.take();
         if no_ranges.load(Ordering::Relaxed) {
@@ -906,7 +984,6 @@ impl Downloader {
     #[allow(clippy::too_many_arguments)]
     async fn segment_worker(
         &self,
-        url: &str,
         part: &Path,
         session: &std::sync::Mutex<Session>,
         wake: &tokio::sync::Notify,
@@ -921,9 +998,11 @@ impl Downloader {
                 if s.failure.is_some() || s.outstanding == 0 || no_ranges.load(Ordering::Relaxed) {
                     return;
                 }
-                s.queue.pop_front()
+                let source = s.current;
+                let seg = s.queue.pop_front().or_else(|| s.steal());
+                seg.map(|seg| (seg, source, s.sources[source].clone()))
             };
-            let Some(mut seg) = next else {
+            let Some((mut seg, source, url)) = next else {
                 // 其他连接还在下载：等它们完成或拆出新的分段
                 let _ = tokio::time::timeout(Duration::from_millis(200), wake.notified()).await;
                 continue;
@@ -935,11 +1014,16 @@ impl Downloader {
             }
             let started = Instant::now();
             let before = seg.downloaded;
-            let result = self.fetch_segment(url, part, &mut seg, session, counters, cancel, written).await;
+            let url = url.as_str();
+            let result = self.fetch_segment(url, source, part, &mut seg, session, counters, cancel, written).await;
             // 先在锁内更新状态，释放锁后再等待
             let retry = {
                 let mut s = session.lock().expect("segment session");
                 s.rates.remove(&seg.id);
+                // 下载期间后半段可能被其他连接分走
+                if let Some((_, end)) = s.active.remove(&seg.id) {
+                    seg.end = end;
+                }
                 match result {
                     Ok(()) => {
                         let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -974,8 +1058,23 @@ impl Downloader {
                             true
                         }
                     }
+                    Err(SegmentError::Switched) => {
+                        s.queue.push_back(seg);
+                        false
+                    }
                     Err(SegmentError::Fatal(e)) => {
-                        s.failure.get_or_insert(e);
+                        // 这个源返回错误状态（如 404）：还有其他源时剩余部分换源继续
+                        let http_error = matches!(e, CoreError::HttpStatus { .. });
+                        if http_error && s.current == source && source + 1 < s.sources.len() {
+                            log::info!("{url} 返回错误（{e}），剩余部分换用 {}", s.sources[source + 1]);
+                            s.current = source + 1;
+                            s.queue.push_back(seg);
+                        } else if http_error && s.current != source {
+                            // 其他连接已经换了源
+                            s.queue.push_back(seg);
+                        } else {
+                            s.failure.get_or_insert(e);
+                        }
                         false
                     }
                 }
@@ -992,6 +1091,7 @@ impl Downloader {
     async fn fetch_segment(
         &self,
         url: &str,
+        source: usize,
         part: &Path,
         seg: &mut Segment,
         session: &std::sync::Mutex<Session>,
@@ -1036,6 +1136,7 @@ impl Downloader {
         let io = |e: CoreError| SegmentError::Fatal(e);
         let mut file = tokio::fs::OpenOptions::new().write(true).open(part).await.at(part).map_err(io)?;
         file.seek(std::io::SeekFrom::Start(from)).await.at(part).map_err(io)?;
+        session.lock().expect("segment session").active.insert(seg.id, (from, seg.end));
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::with_capacity(SEGMENT_FLUSH);
         let started = Instant::now();
@@ -1045,6 +1146,7 @@ impl Downloader {
             if cancel.is_cancelled() {
                 break Err(SegmentError::Fatal(CoreError::Cancelled));
             }
+            sync_end(session, seg, &mut buf);
             let room = seg.remaining().saturating_sub(buf.len() as u64);
             if room == 0 {
                 break Ok(());
@@ -1060,7 +1162,11 @@ impl Downloader {
             counters.net_bytes.fetch_add(take as u64, Ordering::Relaxed);
             buf.extend_from_slice(&chunk[..take]);
             attempt += take as u64;
+            if let Some(a) = session.lock().expect("segment session").active.get_mut(&seg.id) {
+                a.0 = seg.offset() + buf.len() as u64;
+            }
             if buf.len() >= SEGMENT_FLUSH {
+                sync_end(session, seg, &mut buf);
                 if let Err(e) = flush_segment(&mut file, &mut buf, seg, part, counters, written).await {
                     break Err(io(e));
                 }
@@ -1071,6 +1177,9 @@ impl Downloader {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
                 let own = attempt as f64 / secs;
                 let mut s = session.lock().expect("segment session");
+                if s.current != source {
+                    break Err(SegmentError::Switched);
+                }
                 s.rates.insert(seg.id, (own, Instant::now()));
                 if started.elapsed() >= SEGMENT_SLOW_AFTER
                     && self.http.limiter().rate() == 0
@@ -1092,11 +1201,20 @@ impl Downloader {
             }
         };
         // 已经收到的数据写入文件，重连时从这里继续
+        sync_end(session, seg, &mut buf);
         if let Err(e) = flush_segment(&mut file, &mut buf, seg, part, counters, written).await {
             return Err(io(e));
         }
         outcome
     }
+}
+
+/// 读取分段最新的终点（后半段可能已被其他连接分走），丢掉缓冲中超出终点的部分。
+fn sync_end(session: &std::sync::Mutex<Session>, seg: &mut Segment, buf: &mut Vec<u8>) {
+    if let Some((_, end)) = session.lock().expect("segment session").active.get(&seg.id) {
+        seg.end = *end;
+    }
+    buf.truncate(seg.remaining().min(buf.len() as u64) as usize);
 }
 
 /// 把缓冲的数据写入文件，并推进分段与进度。
@@ -1391,6 +1509,55 @@ mod tests {
             .size(Some(data.len() as u64));
         d.download_all(vec![task], Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), *data);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_take_over_part_of_a_slow_segment() {
+        use crate::download::DownloadSource;
+        // 4MB 只有一个分段；每个连接 1MB/s，单个连接需要 4 秒
+        let data: Arc<Vec<u8>> = Arc::new((0..4 * 1024 * 1024u32).map(|i| (i * 13 % 247) as u8).collect());
+        let (base, conns) = serve(data.clone(), 1024 * 1024).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.bin");
+        let d = Downloader::new(HttpClient::new(DownloadSource::Official).unwrap(), 64);
+        let task = DownloadTask::new(format!("{base}/file"), &path).sha1(Some(sha1_bytes(&data))).size(Some(data.len() as u64));
+        let progress = Arc::new(std::sync::Mutex::new(Progress::default()));
+        let p = progress.clone();
+        let started = Instant::now();
+        d.download_all(vec![task], Arc::new(move |x| *p.lock().unwrap() = x), &CancelToken::new()).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *data);
+        assert!(conns.load(Ordering::Relaxed) > 1, "空闲连接应当分担");
+        assert!(started.elapsed() < Duration::from_millis(3000), "{:?}", started.elapsed());
+        // 分担的部分不重复计入进度
+        assert_eq!(progress.lock().unwrap().done_bytes, data.len() as u64);
+        assert_eq!(d.connections.available_permits(), 64);
+    }
+
+    #[tokio::test]
+    async fn slow_official_source_switches_to_mirror_and_keeps_progress() {
+        use crate::download::DownloadSource;
+        let data: Arc<Vec<u8>> = Arc::new((0..6 * 1024 * 1024u32).map(|i| (i % 233) as u8).collect());
+        // 官方源每个连接 32KB/s（整个文件要三分钟），镜像很快
+        let (slow, _) = serve(data.clone(), 32 * 1024).await;
+        let (fast, fast_conns) = serve(data.clone(), 64 * 1024 * 1024).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.jar");
+        let http = HttpClient::new(DownloadSource::Auto).unwrap();
+        assert!(http.checks_slowness());
+        let d = Downloader::new(http, 64);
+        let task = DownloadTask::new("x", &path).sha1(Some(sha1_bytes(&data))).size(Some(data.len() as u64));
+        let counters = Arc::new(Counters::default());
+        let started = Instant::now();
+        d.download_from_sources(&task, &[format!("{slow}/file"), format!("{fast}/file")], &counters, &CancelToken::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *data);
+        assert!(started.elapsed() < Duration::from_secs(10), "应当换用镜像：{:?}", started.elapsed());
+        // 已经从官方源下载的部分保留，镜像只接着下载剩余部分
+        assert!(fast_conns.load(Ordering::Relaxed) >= 1, "镜像连接数 {}", fast_conns.load(Ordering::Relaxed));
+        assert_eq!(counters.done_bytes.load(Ordering::Relaxed), data.len() as u64);
+        // 之后的文件优先使用镜像
+        assert!(!d.http.checks_slowness());
     }
 
     #[test]
