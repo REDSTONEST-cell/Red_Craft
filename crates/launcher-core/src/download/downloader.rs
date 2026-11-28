@@ -27,6 +27,8 @@ pub struct DownloadTask {
     pub path: PathBuf,
     pub sha1: Option<String>,
     pub size: Option<u64>,
+    split_allowed: bool,
+    fallback_urls: Vec<String>,
 }
 
 impl DownloadTask {
@@ -36,7 +38,39 @@ impl DownloadTask {
             path: path.into(),
             sha1: None,
             size: None,
+            split_allowed: true,
+            fallback_urls: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_fallbacks(mut self, urls: &[String]) -> Self {
+        self.fallback_urls = urls.to_vec();
+        self
+    }
+
+    fn candidates(&self, http: &HttpClient) -> Vec<String> {
+        let mut urls = http.file_candidates(&self.url, self.sha1.as_deref());
+        if self.fallback_urls.is_empty() {
+            return urls;
+        }
+        for alternate in &self.fallback_urls {
+            for url in http.file_candidates(alternate, self.sha1.as_deref()) {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+        // 多个 CDN 可能共用同一镜像。保留清单内的先后顺序，再按用户的源偏好分组。
+        let mirrors_first = match http.source() {
+            super::source::DownloadSource::Auto => !http.checks_slowness(),
+            super::source::DownloadSource::Bmclapi => true,
+            super::source::DownloadSource::Official => false,
+        };
+        urls.sort_by_key(|url| {
+            let declared = url == &self.url || self.fallback_urls.contains(url);
+            declared == mirrors_first
+        });
+        urls
     }
 
     pub fn sha1(mut self, sha1: Option<impl Into<String>>) -> Self {
@@ -46,6 +80,12 @@ impl DownloadTask {
 
     pub fn size(mut self, size: Option<u64>) -> Self {
         self.size = size.filter(|s| *s > 0);
+        self
+    }
+
+    /// 索引会阻塞后续的全部资源任务。整文件下载能在同一次请求中测速、换源和校验。
+    pub(crate) fn without_splitting(mut self) -> Self {
+        self.split_allowed = false;
         self
     }
 }
@@ -424,7 +464,7 @@ impl Downloader {
         if let Some(parent) = task.path.parent() {
             tokio::fs::create_dir_all(parent).await.at(parent)?;
         }
-        let candidates = self.http.candidates(&task.url);
+        let candidates = task.candidates(&self.http);
         self.download_from_sources(task, &candidates, counters, cancel, single).await
     }
 
@@ -495,10 +535,10 @@ impl Downloader {
         // 大小已知时按大小决定；单独下载一个大小未知的文件时先探测（批量任务里的小文件不逐个探测）
         let size = match task.size {
             Some(size) => Some(size),
-            None if single => self.probe_size(url).await,
+            None if single && task.split_allowed => self.probe_size(url).await,
             None => None,
         };
-        if let Some(size) = size.filter(|s| *s >= SEGMENT_FILE_MIN) {
+        if let Some(size) = size.filter(|s| task.split_allowed && *s >= SEGMENT_FILE_MIN) {
             if task.size.is_none() {
                 counters.total_bytes.fetch_add(size, Ordering::Relaxed);
                 *counted_total = size;
@@ -1330,6 +1370,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), *data);
         // 1 次探测 + 2 个分段
         assert_eq!(conns.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn fallback_urls_are_tried_after_the_primary() {
+        let data: Arc<Vec<u8>> = Arc::new((0..6 * 1024 * 1024u32).map(|i| (i % 239) as u8).collect());
+        let (base, _) = serve(data.clone(), 64 * 1024 * 1024).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let d = Downloader::new(HttpClient::new(crate::download::DownloadSource::Official).unwrap(), 8);
+        let task = DownloadTask::new(format!("{base}/bad"), &path)
+            .with_fallbacks(&[format!("{base}/good")])
+            .sha1(Some(sha1_bytes(&data)))
+            .size(Some(data.len() as u64));
+        d.download_all(vec![task], Arc::new(|_| {}), &CancelToken::new()).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *data);
     }
 
     #[test]

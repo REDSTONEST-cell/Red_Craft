@@ -126,6 +126,7 @@ fn parse_mrpack(v: &Value) -> Result<ModpackInfo> {
         ("quilt-loader", LoaderKind::Quilt),
         ("forge", LoaderKind::Forge),
         ("neoforge", LoaderKind::NeoForge),
+        ("neo-forge", LoaderKind::NeoForge),
     ]
     .iter()
     .find_map(|(key, kind)| {
@@ -271,8 +272,14 @@ pub async fn download_pack_files(
     for f in &info.files {
         match f {
             PackFile::Direct { path, urls, sha1, size } => {
-                let Some(url) = urls.first() else { continue };
-                tasks.push(DownloadTask::new(fix_curseforge_url(url), game_dir.join(path)).sha1(sha1.clone()).size(Some(*size)));
+                let (url, alternates) = urls.split_first().ok_or_else(|| {
+                    CoreError::InvalidData(format!("整合包文件 {path} 没有下载地址"))
+                })?;
+                let alternates: Vec<String> = alternates.iter().map(|u| fix_curseforge_url(u)).collect();
+                tasks.push(DownloadTask::new(fix_curseforge_url(url), game_dir.join(path))
+                    .with_fallbacks(&alternates)
+                    .sha1(sha1.clone())
+                    .size(Some(*size)));
             }
             PackFile::Curse { project, file } => curse.push((*project, *file)),
         }
