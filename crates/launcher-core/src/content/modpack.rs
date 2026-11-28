@@ -75,6 +75,13 @@ fn read_zip_entry(zip: &mut zip::ZipArchive<std::fs::File>, path: &Path, name: &
 }
 
 /// 读取整合包信息（阻塞调用）。
+/// 修正 CurseForge 的旧下载地址（与 PCL 相同）：统一换成 edge.forgecdn.net，镜像也按这个地址映射。
+pub fn fix_curseforge_url(url: &str) -> String {
+    url.replace("-service.overwolf.wtf", ".forgecdn.net")
+        .replace("://media.", "://edge.")
+        .replace("://mediafilez.", "://edge.")
+}
+
 /// 整合包压缩包根目录下的 icon.png（MultiMC 等格式会带）；没有时返回 None。
 pub fn pack_icon(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
@@ -268,8 +275,9 @@ pub async fn download_pack_files(
                 let (url, alternates) = urls.split_first().ok_or_else(|| {
                     CoreError::InvalidData(format!("整合包文件 {path} 没有下载地址"))
                 })?;
-                tasks.push(DownloadTask::new(url, game_dir.join(path))
-                    .with_fallbacks(alternates)
+                let alternates: Vec<String> = alternates.iter().map(|u| fix_curseforge_url(u)).collect();
+                tasks.push(DownloadTask::new(fix_curseforge_url(url), game_dir.join(path))
+                    .with_fallbacks(&alternates)
                     .sha1(sha1.clone())
                     .size(Some(*size)));
             }
@@ -305,7 +313,7 @@ pub async fn download_pack_files(
                 _ => "mods",
             };
             let url = match &f.download_url {
-                Some(u) if !u.is_empty() => u.clone(),
+                Some(u) if !u.is_empty() => fix_curseforge_url(u),
                 _ => format!("https://edge.forgecdn.net/files/{}/{}/{}", f.id / 1000, f.id % 1000, f.file_name),
             };
             let sha1 = f.hashes.iter().find(|h| h.algo == 1).map(|h| h.value.clone());
@@ -354,6 +362,16 @@ pub fn extract_overrides(pack: &Path, info: &ModpackInfo, game_dir: &Path) -> Re
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn curseforge_urls_are_normalized() {
+        assert_eq!(
+            super::fix_curseforge_url("https://mediafilez.forgecdn.net/files/4371/666/jei.jar"),
+            "https://edge.forgecdn.net/files/4371/666/jei.jar"
+        );
+        assert_eq!(super::fix_curseforge_url("https://media.forgecdn.net/files/1/2/a.jar"), "https://edge.forgecdn.net/files/1/2/a.jar");
+        assert_eq!(super::fix_curseforge_url("https://cdn.modrinth.com/data/x/a.jar"), "https://cdn.modrinth.com/data/x/a.jar");
+    }
 
     #[test]
     fn pack_icon_reads_root_icon_png_only() {
