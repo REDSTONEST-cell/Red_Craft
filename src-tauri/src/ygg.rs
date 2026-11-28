@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use launcher_core::auth::yggdrasil::{self, YggLogin, YggProfile, YggServer, YggSession};
 use launcher_core::auth::{Account, AccountKind, AuthlibArgs, LaunchAuth};
-use launcher_core::download::{CancelToken, Downloader};
+use launcher_core::download::CancelToken;
 use launcher_core::install::Reporter;
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -201,7 +201,7 @@ pub async fn yggdrasil_launch_auth(
         .clone()
         .ok_or_else(|| AppError::msg("登录信息缺少角色", "请删除这个账号后重新登录。"))?;
 
-    let downloader = Downloader::new(http, state.settings().concurrency);
+    let downloader = state.downloader(http);
     let dir = state.paths.config_dir.join("authlib-injector");
     let jar = yggdrasil::ensure_authlib_injector(&downloader, &dir, reporter, cancel).await?;
     Ok(LaunchAuth::yggdrasil(

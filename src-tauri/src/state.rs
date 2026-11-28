@@ -26,6 +26,8 @@ pub struct AppState {
     pub accounts: RwLock<AccountStore>,
     pub tasks: Arc<Tasks>,
     http: Mutex<Option<Clients>>,
+    /// 所有下载任务共用的连接池：(并发数, 连接池)，并发数设置变化时重建
+    connections: Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     pub manifest: tokio::sync::Mutex<Option<VersionManifest>>,
     pub java: Mutex<Option<Vec<JavaInstall>>>,
     /// 实例 id → 正在运行的游戏进程 pid
@@ -74,6 +76,7 @@ impl AppState {
             accounts: RwLock::new(accounts),
             tasks: Arc::new(Tasks::default()),
             http: Mutex::new(None),
+            connections: Mutex::new(None),
             manifest: tokio::sync::Mutex::new(None),
             java: Mutex::new(None),
             running: Mutex::new(HashMap::new()),
@@ -165,13 +168,31 @@ impl AppState {
         Ok(self.clients()?.community)
     }
 
+    /// 所有下载共用的连接池（游戏本体、加载器、整合包文件同时下载时合计不超过并发数）。
+    pub fn connection_pool(&self) -> Arc<tokio::sync::Semaphore> {
+        let limit = self.settings().concurrency.clamp(1, 256);
+        let mut slot = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some((n, pool)) if *n == limit => pool.clone(),
+            _ => {
+                let pool = Arc::new(tokio::sync::Semaphore::new(limit));
+                *slot = Some((limit, pool.clone()));
+                pool
+            }
+        }
+    }
+
+    pub fn downloader(&self, http: HttpClient) -> Downloader {
+        Downloader::new(http, self.settings().concurrency).with_connections(self.connection_pool())
+    }
+
     pub fn installer(&self) -> AppResult<Installer> {
-        let downloader = Downloader::new(self.http()?, self.settings().concurrency);
+        let downloader = self.downloader(self.http()?);
         Ok(Installer::new(downloader, self.game_dir()))
     }
 
     /// 下载社区资源（Mod、资源包、整合包文件）使用的下载器。
     pub fn community_downloader(&self) -> AppResult<Downloader> {
-        Ok(Downloader::new(self.http_community()?, self.settings().concurrency))
+        Ok(self.downloader(self.http_community()?))
     }
 }

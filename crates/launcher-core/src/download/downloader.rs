@@ -288,6 +288,12 @@ impl Downloader {
         is_valid(&task.path, task.sha1.as_deref(), task.size).await
     }
 
+    /// 与其他下载器共用同一个连接池（与 PCL 相同：同时进行的所有下载任务合计不超过并发数）。
+    pub fn with_connections(mut self, pool: Arc<Semaphore>) -> Self {
+        self.connections = pool;
+        self
+    }
+
     /// 占用连接池中的一个连接，返回的许可释放时归还。
     async fn connection(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.connections.clone().acquire_owned().await.expect("connection pool closed")

@@ -635,22 +635,28 @@ pub async fn install_modpack(
             Some(l) => Some(LoaderChoice::from_pack(&state.http_meta()?, &info.mc_version, l.kind, &l.version).await?),
             None => None,
         };
-        crate::commands::create_instance(&state, &installer, &entry, choice.as_ref(), None, &name, Some(true), &reporter, &cancel)
-            .await?;
-
-        // 3. 文件与 overrides；失败时删除新建的实例
+        // 3. 与 PCL 相同：安装游戏与加载器的同时，下载整合包清单里的全部文件并解压 overrides，
+        //    两边共用同一个连接池；任一边失败时停止另一边，并删除新建的实例
         let game_dir = installer.game.version_dir(&name);
-        let result: AppResult<()> = async {
+        let (game_reporter, pack_reporter) = parallel_reporters(&reporter);
+        let install_game = async {
+            crate::commands::create_instance(&state, &installer, &entry, choice.as_ref(), None, &name, Some(true), &game_reporter, &cancel)
+                .await?;
+            game_reporter.stage("已完成");
+            AppResult::Ok(())
+        };
+        let install_files = async {
             let cf = CurseForge::new(state.http_community()?, Some(state.settings().curseforge_api_key));
-            content::download_pack_files(&info, &game_dir, &community, &cf, &reporter, &cancel).await?;
-            reporter.stage("解压整合包配置");
+            content::download_pack_files(&info, &game_dir, &community, &cf, &pack_reporter, &cancel).await?;
+            pack_reporter.stage("解压整合包配置");
             let (p, i, g) = (pack_path.clone(), info.clone(), game_dir.clone());
             tauri::async_runtime::spawn_blocking(move || content::extract_overrides(&p, &i, &g))
                 .await
                 .map_err(|e| AppError::msg(e.to_string(), ""))??;
-            Ok(())
-        }
-        .await;
+            pack_reporter.stage("已完成");
+            AppResult::Ok(())
+        };
+        let result = tokio::try_join!(install_game, install_files).map(|_| ());
         if result.is_ok() {
             // 整合包自带图标时设为版本图标；没有图标则显示加载器的默认图标
             if let Err(e) = set_pack_icon(&state, &source, &pack_path, &name).await {
@@ -665,6 +671,49 @@ pub async fn install_modpack(
         }
         result
     }))
+}
+
+/// 把一个任务拆成并行的两部分（安装游戏 / 下载整合包文件）：阶段文字合并显示，下载进度相加。
+fn parallel_reporters(parent: &launcher_core::install::Reporter) -> (launcher_core::install::Reporter, launcher_core::install::Reporter) {
+    use launcher_core::download::Progress;
+    use launcher_core::install::Reporter;
+    use std::sync::Arc;
+    #[derive(Default)]
+    struct Shared {
+        stages: [String; 2],
+        progress: [Option<Progress>; 2],
+    }
+    let shared = Arc::new(std::sync::Mutex::new(Shared::default()));
+    let make = |i: usize, label: &'static str| {
+        let (s1, s2, p1, p2) = (shared.clone(), shared.clone(), parent.clone(), parent.clone());
+        Reporter {
+            stage: Arc::new(move |stage: &str| {
+                let text = {
+                    let mut s = s1.lock().unwrap_or_else(|e| e.into_inner());
+                    s.stages[i] = format!("{label}：{stage}");
+                    s.stages.iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
+                };
+                (p1.stage)(&text);
+            }),
+            progress: Arc::new(move |progress: Progress| {
+                let sum = {
+                    let mut s = s2.lock().unwrap_or_else(|e| e.into_inner());
+                    s.progress[i] = Some(progress);
+                    s.progress.iter().flatten().fold(Progress::default(), |mut acc, p| {
+                        acc.total_files += p.total_files;
+                        acc.done_files += p.done_files;
+                        acc.failed_files += p.failed_files;
+                        acc.total_bytes += p.total_bytes;
+                        acc.done_bytes += p.done_bytes;
+                        acc.speed += p.speed;
+                        acc
+                    })
+                };
+                (p2.progress)(sum);
+            }),
+        }
+    };
+    (make(0, "游戏"), make(1, "整合包"))
 }
 
 /// 把整合包的图标设为新版本的图标：在线整合包用项目图标，本地整合包用压缩包内的 icon.png。
@@ -1109,5 +1158,32 @@ pub async fn serve_icon(app: AppHandle, request: tauri::http::Request<Vec<u8>>) 
             .body(b)
             .unwrap(),
         None => not_found(),
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::parallel_reporters;
+    use launcher_core::download::Progress;
+    use launcher_core::install::Reporter;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn parallel_parts_show_combined_stage_and_progress() {
+        let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let last = Arc::new(Mutex::new(Progress::default()));
+        let (s, l) = (stages.clone(), last.clone());
+        let parent = Reporter {
+            stage: Arc::new(move |t: &str| s.lock().unwrap().push(t.to_string())),
+            progress: Arc::new(move |p: Progress| *l.lock().unwrap() = p),
+        };
+        let (game, pack) = parallel_reporters(&parent);
+        game.stage("下载依赖库");
+        pack.stage("下载整合包文件");
+        assert_eq!(stages.lock().unwrap().last().unwrap(), "游戏：下载依赖库 · 整合包：下载整合包文件");
+        (game.progress)(Progress { total_files: 10, done_files: 4, total_bytes: 100, done_bytes: 40, speed: 5, ..Default::default() });
+        (pack.progress)(Progress { total_files: 20, done_files: 1, total_bytes: 900, done_bytes: 60, speed: 7, ..Default::default() });
+        let p = last.lock().unwrap().clone();
+        assert_eq!((p.total_files, p.done_files, p.total_bytes, p.done_bytes, p.speed), (30, 5, 1000, 100, 12));
     }
 }
