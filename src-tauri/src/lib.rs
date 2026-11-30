@@ -119,6 +119,7 @@ pub fn run() {
             commands::set_instance_icon,
             commands::get_instance_config,
             commands::save_instance_config,
+            commands::set_instance_favorite,
             commands::select_instance,
             commands::open_instance_dir,
             commands::open_game_dir,
