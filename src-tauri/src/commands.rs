@@ -129,6 +129,8 @@ pub struct InstanceInfo {
     running: bool,
     /// 自定义版本图标（已授权给 asset 协议）；`None` 时前端显示默认图标
     icon: Option<PathBuf>,
+    /// 已收藏（置顶）
+    favorite: bool,
 }
 
 pub fn instance_isolated(state: &AppState, summary: &InstanceSummary, config: &InstanceConfig) -> bool {
@@ -153,7 +155,7 @@ pub async fn list_instances(app: AppHandle, state: State<'_, AppState>) -> AppRe
         .filter(|s| is_hidden_base(&game, &list, &s.id, INSTANCE_CONFIG))
         .map(|s| s.id.clone())
         .collect();
-    Ok(list
+    let mut list: Vec<InstanceInfo> = list
         .into_iter()
         .filter(|s| !hidden.contains(&s.id))
         .map(|mut summary| {
@@ -172,10 +174,27 @@ pub async fn list_instances(app: AppHandle, state: State<'_, AppState>) -> AppRe
                 last_played: config.last_played,
                 running: running.contains_key(&summary.id),
                 icon,
+                favorite: config.favorite,
                 summary,
             }
         })
-        .collect())
+        .collect();
+    // 收藏的版本置顶，其余保持原来的顺序
+    list.sort_by_key(|i| !i.favorite);
+    Ok(list)
+}
+
+/// 收藏或取消收藏版本（收藏的版本在列表中置顶）。
+#[tauri::command]
+pub fn set_instance_favorite(state: State<'_, AppState>, id: String, favorite: bool) -> AppResult<()> {
+    validate_instance_name(&id)?;
+    let game = state.game_dir();
+    if !game.version_json(&id).is_file() {
+        return Err(AppError::msg(format!("找不到版本 {id}"), "这个版本可能已被删除，请刷新列表。"));
+    }
+    let mut config = InstanceConfig::load(&game, &id);
+    config.favorite = favorite;
+    Ok(config.save(&game, &id)?)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -433,8 +452,10 @@ pub fn get_instance_config(state: State<'_, AppState>, id: String) -> InstanceCo
 pub fn save_instance_config(state: State<'_, AppState>, id: String, mut config: InstanceConfig) -> AppResult<()> {
     validate_instance_name(&id)?;
     let game = state.game_dir();
-    // 图标只通过 set_instance_icon 修改，这里保留磁盘上的值，避免旧的前端数据覆盖刚换好的图标
-    config.icon = InstanceConfig::load(&game, &id).icon;
+    // 图标、收藏只通过各自的命令修改，这里保留磁盘上的值，避免旧的前端数据覆盖
+    let disk = InstanceConfig::load(&game, &id);
+    config.icon = disk.icon;
+    config.favorite = disk.favorite;
     Ok(config.save(&game, &id)?)
 }
 

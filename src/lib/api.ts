@@ -143,6 +143,8 @@ export interface InstanceInfo {
   running: boolean;
   /** 自定义版本图标的本地路径；null 表示使用默认图标 */
   icon: string | null;
+  /** 已收藏：在版本列表中置顶 */
+  favorite: boolean;
 }
 
 export interface OptiFineVersion {
@@ -345,6 +347,8 @@ export interface InstanceConfig {
   checkFiles: boolean | null;
   /** 自定义图标文件名（只读，通过 setInstanceIcon 修改） */
   icon: string | null;
+  /** 已收藏（只读，通过 setInstanceFavorite 修改） */
+  favorite?: boolean;
 }
 
 export type AccountKind =
@@ -522,6 +526,7 @@ export const api = {
   renameInstance: (id: string, name: string) => call<string>("rename_instance", { id, name }),
   /** 设置自定义版本图标；path 为 null 时恢复默认图标 */
   setInstanceIcon: (id: string, path: string | null) => call<void>("set_instance_icon", { id, path }),
+  setInstanceFavorite: (id: string, favorite: boolean) => call<void>("set_instance_favorite", { id, favorite }),
   getInstanceConfig: (id: string) => call<InstanceConfig>("get_instance_config", { id }),
   saveInstanceConfig: (id: string, config: InstanceConfig) =>
     call<void>("save_instance_config", { id, config }),

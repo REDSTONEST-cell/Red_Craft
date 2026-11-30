@@ -66,7 +66,7 @@
         value={inst?.id ?? null}
         options={app.instances.map((i) => ({
           value: i.id,
-          label: i.id,
+          label: i.favorite ? `★ ${i.id}` : i.id,
           hint: `Minecraft ${i.mcVersion}${i.loader ? ` · ${LOADER_LABEL[i.loader.kind]} ${i.loader.version}` : ""}`,
         }))}
         placeholder="选择版本"
@@ -122,7 +122,7 @@
             <span class="kicker">其它版本</span>
             <div class="chips">
               {#each app.instances.filter((i) => i.id !== inst.id).slice(0, 6) as other}
-                <button class="chip" onclick={() => selectInstance(other.id)}>{other.id}</button>
+                <button class="chip" onclick={() => selectInstance(other.id)}>{other.favorite ? "★ " : ""}{other.id}</button>
               {/each}
             </div>
           </div>

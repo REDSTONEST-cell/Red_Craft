@@ -281,6 +281,8 @@ pub struct InstanceConfig {
     pub check_files: Option<bool>,
     /// 自定义版本图标：版本目录中由启动器生成的 `rcl-icon-<hex>.png`；`None` 表示默认图标
     pub icon: Option<String>,
+    /// 收藏的版本在版本列表中置顶
+    pub favorite: bool,
 }
 
 pub const INSTANCE_CONFIG: &str = "redcraft.json";
@@ -412,6 +414,17 @@ mod tests {
         assert!(ModdedAndNonRelease.applies(true, true) && ModdedAndNonRelease.applies(false, false));
         assert!(!ModdedAndNonRelease.applies(false, true));
         assert!(All.applies(false, true));
+    }
+
+    #[test]
+    fn instance_favorite_defaults_off_and_round_trips() {
+        // 旧版本的配置文件没有这个字段
+        let old: InstanceConfig = serde_json::from_str(r#"{"lastPlayed": 1}"#).unwrap();
+        assert!(!old.favorite);
+        let fav = InstanceConfig { favorite: true, ..Default::default() };
+        let text = serde_json::to_string(&fav).unwrap();
+        assert!(text.contains("\"favorite\":true"));
+        assert!(serde_json::from_str::<InstanceConfig>(&text).unwrap().favorite);
     }
 
     #[test]

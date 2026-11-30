@@ -45,6 +45,20 @@
     refreshInstances();
   });
 
+  // 收藏的版本置顶（排序由后端完成，所有显示版本列表的地方都一致）
+  let favBusy = $state<string | null>(null);
+  async function toggleFavorite(inst: InstanceInfo) {
+    favBusy = inst.id;
+    try {
+      await api.setInstanceFavorite(inst.id, !inst.favorite);
+      await refreshInstances();
+    } catch (e) {
+      showError(e, "操作失败");
+    } finally {
+      favBusy = null;
+    }
+  }
+
   const current = $derived(selectedInstance());
 
   let confirmDelete = $state<InstanceInfo | null>(null);
@@ -457,6 +471,17 @@
           {/if}
         </div>
         <div class="actions" class:hidden={selecting}>
+          <button
+            class="btn sm icon fav"
+            class:on={inst.favorite}
+            title={inst.favorite ? "取消收藏" : "收藏并置顶"}
+            aria-label={inst.favorite ? `取消收藏 ${inst.id}` : `收藏 ${inst.id}`}
+            aria-pressed={inst.favorite}
+            disabled={favBusy === inst.id}
+            onclick={() => toggleFavorite(inst)}
+          >
+            <Icon name="star" size={14} />
+          </button>
           {#if current?.id === inst.id}
             <button class="btn sm pick" disabled>已选择</button>
           {:else}
@@ -706,6 +731,12 @@
     display: flex;
     gap: 8px;
     align-items: center;
+  }
+  .fav.on {
+    color: #e8a317;
+  }
+  .fav.on :global(svg path) {
+    fill: currentColor;
   }
   .pick {
     min-width: 64px;
