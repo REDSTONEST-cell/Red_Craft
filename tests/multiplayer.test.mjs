@@ -43,3 +43,13 @@ test('connection route says whether IPv4 or IPv6 is used', async () => {
   assert.equal(describeLink({ ipVersion: 'IPv4', lan: true, protocol: 'udp', latencyMs: null, relayed: false }), 'IPv4 局域网直连 · UDP');
   assert.equal(describeLink({ ipVersion: null, lan: false, protocol: '', latencyMs: 40, relayed: true }), '经其他成员转发 · 延迟 40 ms');
 });
+
+test('lan conflicts name the other computer and suggest a manual port', async () => {
+  const { exceptionTips } = await multiplayerModule();
+  const tips = exceptionTips(4, { portBlocked: false, port: null, lanConflict: { localPort: 25565, foreign: [{ address: '192.168.0.20', port: 25677 }], retries: 4 } });
+  assert.ok(tips[0].includes('192.168.0.20（端口 25677）'));
+  assert.ok(tips[0].includes('本机的游戏（端口 25565）'));
+  assert.ok(tips[0].includes('已自动重试 4 次'));
+  assert.ok(tips.some((t) => t.includes('游戏端口')));
+  assert.ok(exceptionTips(4, null).some((t) => t.includes('游戏端口')));
+});

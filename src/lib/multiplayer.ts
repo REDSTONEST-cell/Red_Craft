@@ -30,7 +30,8 @@ export type MultiplayerState =
 export const multiplayerApi = {
   info: () => invoke<MultiplayerInfo>("multiplayer_info"),
   state: () => invoke<MultiplayerState>("multiplayer_state"),
-  host: (player: string | null) => invoke<void>("multiplayer_host", { player }),
+  /** gamePort：手动指定本机游戏的端口（备用方法），不填时自动寻找本机对局域网开放的游戏 */
+  host: (player: string | null, gamePort: number | null = null) => invoke<void>("multiplayer_host", { player, gamePort }),
   join: (room: string, player: string | null) => invoke<string>("multiplayer_join", { room, player }),
   leave: () => invoke<void>("multiplayer_leave"),
   install: () => invoke<void>("multiplayer_install"),
@@ -67,6 +68,17 @@ export interface Diagnosis {
   /** 本机无法在房主的游戏端口上建立转发（Windows 上多为该端口被系统保留） */
   portBlocked: boolean;
   port: number | null;
+  /** 创建房间时局域网里有其他电脑也开放了游戏 */
+  lanConflict?: LanConflict | null;
+}
+
+export interface LanConflict {
+  /** 本机游戏的端口 */
+  localPort: number | null;
+  /** 局域网里其他电脑开放的游戏 */
+  foreign: { address: string; port: number }[];
+  /** 联机组件选中别人的游戏后自动重试的次数 */
+  retries: number;
 }
 
 const CHARS = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -125,8 +137,21 @@ export function exceptionTips(type: number, diagnosis: Diagnosis | null): string
     case 2:
       return ["请完全退出启动器后重新打开再加入。", "仍然失败时请点「导出联机日志」，把日志发给开发者排查。"];
     case 3:
-    case 4:
-      return ["请房主重新「对局域网开放」并创建房间，把新的房间号发给你。"];
+    case 4: {
+      const c = diagnosis?.lanConflict;
+      if (c && c.foreign.length) {
+        const others = c.foreign.map((f) => `${f.address}（端口 ${f.port}）`).join("、");
+        return [
+          `局域网中的 ${others} 也开放了游戏，联机组件选中了它，而不是本机的游戏${c.localPort ? `（端口 ${c.localPort}）` : ""}${c.retries ? `，已自动重试 ${c.retries} 次` : ""}。`,
+          "返回后在「创建房间」中填写「游戏端口」（游戏聊天栏里「对局域网开放」显示的端口号），手动指定本机的游戏。",
+          "也可以暂时关闭局域网里其他电脑的「对局域网开放」后重新创建房间。",
+        ];
+      }
+      return [
+        "请房主重新「对局域网开放」并创建房间，把新的房间号发给你。",
+        "如果你是房主且房间很快断开：在「创建房间」中填写「游戏端口」手动指定本机的游戏后重试。",
+      ];
+    }
     case 5:
       return ["请房主把启动器或陶瓦联机更新到最新版本。"];
     default:

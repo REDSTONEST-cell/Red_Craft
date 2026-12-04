@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 portable = []
 
 [dependencies]
+socket2 = "0.6"
 launcher-core.workspace = true
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"

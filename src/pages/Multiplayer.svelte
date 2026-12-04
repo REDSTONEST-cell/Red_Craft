@@ -53,7 +53,10 @@
     }
   }
 
-  const host = () => run(() => multiplayerApi.host(player), "创建房间失败");
+  // 手动指定游戏端口（备用方法）：自动找不到或选错时填写
+  let gamePortInput = $state("");
+  const gamePort = $derived(/^\d{1,5}$/.test(gamePortInput.trim()) && +gamePortInput.trim() > 0 && +gamePortInput.trim() < 65536 ? +gamePortInput.trim() : null);
+  const host = () => run(() => multiplayerApi.host(player, gamePort), "创建房间失败");
   const join = () => room && run(() => multiplayerApi.join(room, player), "加入房间失败");
   const leave = () => run(() => multiplayerApi.leave(), "操作失败");
 
@@ -175,7 +178,13 @@
         <li>按 Esc，选择「对局域网开放」，建议把「端口号」设为 25565，再点「创建局域网世界」</li>
         <li>回到这里点「创建房间」，把生成的房间号发给朋友</li>
       </ol>
-      <button class="btn primary" disabled={busy} onclick={host}><Icon name="plus" size={14} /> 创建房间</button>
+      <label class="manual">
+        <span>游戏端口<small>（选填）</small></span>
+        <input class="input mono" inputmode="numeric" placeholder="自动寻找本机的游戏" bind:value={gamePortInput} maxlength="5" />
+      </label>
+      <p class="help">局域网里有其他电脑也开着游戏、房间很快断开时，填写游戏聊天栏中「对局域网开放」显示的端口号。</p>
+      {#if gamePortInput.trim() && !gamePort}<p class="warn">端口号应为 1～65535 的数字。</p>{/if}
+      <button class="btn primary" disabled={busy || (!!gamePortInput.trim() && !gamePort)} onclick={host}><Icon name="plus" size={14} /> 创建房间</button>
     </section>
     <section class="card choice">
       <h2 class="title"><span class="badge" aria-hidden="true"><Icon name="link" size={16} /></span>加入房间</h2>
@@ -248,7 +257,13 @@
       </ul>
     {:else if current.state === "exception"}
       <div class="kicker">联机中断</div>
-      <h2>{current.type === 2 && diagnosis?.portBlocked ? "无法在本机建立游戏端口的转发" : EXCEPTION[current.type] ?? "联机出现了问题"}</h2>
+      <h2>
+        {current.type === 2 && diagnosis?.portBlocked
+          ? "无法在本机建立游戏端口的转发"
+          : current.type === 4 && diagnosis?.lanConflict?.foreign.length
+            ? "联机组件选中了局域网中其他电脑的游戏"
+            : EXCEPTION[current.type] ?? "联机出现了问题"}
+      </h2>
       <ul class="tips">
         {#each exceptionTips(current.type, diagnosis) as tip}<li>{tip}</li>{/each}
       </ul>
@@ -327,6 +342,25 @@
   .warn {
     font-size: 12px;
     color: var(--danger);
+  }
+  .manual {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    font-size: 13px;
+  }
+  .manual span {
+    flex: none;
+    font-weight: 600;
+  }
+  .manual small {
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .manual .input {
+    flex: 1;
+    max-width: 220px;
   }
   .join {
     display: flex;

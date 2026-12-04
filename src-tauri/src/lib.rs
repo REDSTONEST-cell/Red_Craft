@@ -14,6 +14,7 @@ mod launch;
 mod logger;
 mod memory;
 mod migrate;
+mod lan;
 mod multiplayer;
 mod resources;
 mod secrets;
