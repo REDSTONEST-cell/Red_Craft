@@ -7,7 +7,8 @@
 //! 流程：
 //! - 第一次使用时把嵌入的发行包解压到配置目录（macOS 需先安装陶瓦官方安装包，见 `multiplayer_install`）；
 //! - 以 `--hmcl <端口文件>` 模式启动，陶瓦把本机 HTTP 端口写入端口文件；
-//! - 房主：`/state/scanning`，陶瓦找到已「对局域网开放」的游戏后生成房间号；
+//! - 房主：`/state/scanning`，陶瓦找到已「对局域网开放」的游戏后生成房间号。陶瓦不区分广播来自哪台电脑，
+//!   启动器先自己找到本机的游戏，在陶瓦扫描期间只在本机重复广播它，并检查陶瓦选中的端口（见 `lan`）；
 //! - 房客：`/state/guesting?room=…`，连上后在本机提供 `127.0.0.1:端口` 并广播到游戏的局域网列表；
 //! - 退出启动器时调用 `/panic?peaceful=true` 让陶瓦正常退出。
 
@@ -17,7 +18,8 @@ use launcher_core::error::IoContext;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -291,7 +293,10 @@ pub fn multiplayer_info() -> Info {
 pub async fn multiplayer_state() -> AppResult<Value> {
     let Some(port) = port() else { return Ok(json!({ "state": "stopped" })) };
     match request(port, "/state", &[]).await {
-        Ok((200, body)) => Ok(serde_json::from_str(&body).unwrap_or_else(|_| json!({ "state": "stopped" }))),
+        Ok((200, body)) => {
+            let state: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "state": "stopped" }));
+            Ok(host_view(state))
+        }
         _ => {
             set_port(None);
             Ok(json!({ "state": "stopped" }))
@@ -299,20 +304,201 @@ pub async fn multiplayer_state() -> AppResult<Value> {
     }
 }
 
-/// 房主：创建房间（陶瓦会等待本机游戏「对局域网开放」，然后生成房间号）
+/// 创建房间流程进行中时，界面显示「正在寻找」，不显示选错游戏时短暂出现的房间；多次重试失败时显示错误
+fn host_view(state: Value) -> Value {
+    let (working, failed) = with_job(|job| (job.working, job.failed)).unwrap_or((false, false));
+    let index = state["index"].clone();
+    let name = state["state"].as_str().unwrap_or_default();
+    if working && matches!(name, "waiting" | "host-scanning" | "host-starting" | "host-ok") {
+        return json!({ "state": "host-scanning", "index": index });
+    }
+    if failed && name == "waiting" {
+        return json!({ "state": "exception", "index": index, "type": 4 });
+    }
+    state
+}
+
+/// 局域网里其他电脑开放的游戏
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignGame {
+    pub address: String,
+    pub port: u16,
+}
+
+/// 创建房间时遇到的局域网游戏冲突
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanConflict {
+    /// 本机游戏的端口
+    pub local_port: Option<u16>,
+    /// 局域网里其他电脑开放的游戏
+    pub foreign: Vec<ForeignGame>,
+    /// 陶瓦选中了别人的游戏、自动重试的次数
+    pub retries: u32,
+}
+
+/// 正在进行的创建房间流程
+struct HostJob {
+    cancel: Arc<AtomicBool>,
+    /// 还在寻找本机游戏或确认陶瓦选中的端口
+    working: bool,
+    /// 多次重试仍选不中本机的游戏
+    failed: bool,
+    conflict: LanConflict,
+}
+
+static HOST: Mutex<Option<HostJob>> = Mutex::new(None);
+
+fn with_job<T>(f: impl FnOnce(&mut HostJob) -> T) -> Option<T> {
+    HOST.lock().ok()?.as_mut().map(f)
+}
+
+/// 最多让陶瓦重新扫描的次数
+const HOST_ATTEMPTS: u32 = 4;
+/// 只听到其他电脑的游戏时，等待本机游戏的时间；超过后交给陶瓦自己扫描
+const LOCAL_WAIT: Duration = Duration::from_secs(8);
+
+/// 房主：创建房间。启动器先找到本机「对局域网开放」的游戏，再让陶瓦扫描并生成房间号。
 #[tauri::command]
-pub async fn multiplayer_host(app: AppHandle, player: Option<String>) -> AppResult<()> {
+pub async fn multiplayer_host(app: AppHandle, player: Option<String>, game_port: Option<u16>) -> AppResult<()> {
+    // 手动指定端口（备用方法）：先确认本机这个端口上确实有游戏
+    if let Some(p) = game_port {
+        let ok = tauri::async_runtime::spawn_blocking(move || crate::lan::is_local(p)).await.unwrap_or(false);
+        if !ok {
+            return Err(AppError::msg(
+                format!("本机端口 {p} 上没有游戏"),
+                "请确认游戏已「对局域网开放」，并填写游戏聊天栏中显示的端口号",
+            ));
+        }
+    }
     let port = ensure(&app).await?;
     idle(port).await;
-    let player = player.unwrap_or_default();
-    let mut query = Vec::new();
-    if !player.trim().is_empty() {
-        query.push(("player", player.trim()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut job) = HOST.lock() {
+        if let Some(old) = job.take() {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        *job = Some(HostJob { cancel: cancel.clone(), working: true, failed: false, conflict: LanConflict::default() });
     }
-    match request(port, "/state/scanning", &query).await? {
-        (200, _) => Ok(()),
-        (code, _) => Err(AppError::msg(format!("创建房间失败（{code}）"), "请稍后重试")),
+    let player = player.unwrap_or_default().trim().to_string();
+    tauri::async_runtime::spawn(async move {
+        let failed = run_host(port, &player, game_port, &cancel).await;
+        if !cancel.load(Ordering::Relaxed) {
+            with_job(|job| {
+                job.working = false;
+                job.failed = failed;
+            });
+        }
+    });
+    Ok(())
+}
+
+/// 让陶瓦扫描，返回它选中的端口；陶瓦出错、被取消或扫描被中断时返回 `None`
+async fn start_scanning(port: u16, player: &str, cancel: &AtomicBool) -> Option<u16> {
+    let query: Vec<(&str, &str)> = if player.is_empty() { vec![] } else { vec![("player", player)] };
+    if !matches!(request(port, "/state/scanning", &query).await, Ok((200, _))) {
+        return None;
     }
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let Ok((200, body)) = request(port, "/state", &[]).await else { return None };
+        let state: Value = serde_json::from_str(&body).ok()?;
+        match state["state"].as_str() {
+            Some("host-scanning") => continue,
+            Some("host-starting" | "host-ok") => {
+                let room = state["room"].as_str()?.to_string();
+                // 陶瓦的状态里没有端口，从日志中这个房间号的记录读取
+                for _ in 0..20 {
+                    if let Some(p) = log_text().await.and_then(|log| chosen_port(&log, &room)) {
+                        return Some(p);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// 日志里房间 `room` 使用的游戏端口：`HostStarting { code: "U/…", port: 25565 }`
+pub fn chosen_port(log: &str, room: &str) -> Option<u16> {
+    let needle = format!("code: \"{room}\", port: ");
+    let line = log.lines().rev().find(|l| l.contains("HostStarting") && l.contains(&needle))?;
+    let rest = &line[line.find(&needle)? + needle.len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// 创建房间：返回 `true` 表示多次重试仍选不中本机的游戏
+async fn run_host(port: u16, player: &str, game_port: Option<u16>, cancel: &Arc<AtomicBool>) -> bool {
+    // 手动指定了端口：不再监听广播
+    let local = match game_port {
+        Some(p) => {
+            with_job(|job| job.conflict.local_port = Some(p));
+            Some(("Minecraft".to_string(), p))
+        }
+        None => match find_local(cancel).await {
+            Ok(local) => local,
+            Err(()) => return false,
+        },
+    };
+    host_with(port, player, local, cancel).await
+}
+
+/// 找本机对局域网开放的游戏，同时记下局域网里其他电脑的游戏；`Err` 表示已取消
+async fn find_local(cancel: &Arc<AtomicBool>) -> Result<Option<(String, u16)>, ()> {
+    let c = cancel.clone();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        crate::lan::find_local_game(&c, LOCAL_WAIT, |ip, p| {
+            log::info!("局域网中 {ip} 也开放了游戏（端口 {p}）");
+            with_job(|job| job.conflict.foreign.push(ForeignGame { address: ip.to_string(), port: p }));
+        })
+    })
+    .await
+    .unwrap_or(crate::lan::Found::Silent);
+    Ok(match found {
+        crate::lan::Found::Local(motd, p) => {
+            with_job(|job| job.conflict.local_port = Some(p));
+            Some((motd, p))
+        }
+        crate::lan::Found::Cancelled => return Err(()),
+        // 收不到广播或只有别人的游戏：交给陶瓦自己扫描，之后仍检查它选中的端口
+        _ => None,
+    })
+}
+
+/// 让陶瓦扫描并检查它选中的端口，选错时重试；返回 `true` 表示多次重试仍选不中本机的游戏
+async fn host_with(port: u16, player: &str, local: Option<(String, u16)>, cancel: &Arc<AtomicBool>) -> bool {
+    // 让陶瓦扫描；扫描期间只在本机重复广播本机的游戏，让陶瓦先听到它
+    for attempt in 1..=HOST_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let announcer = local.as_ref().and_then(|(motd, p)| crate::lan::announce(motd, *p).ok());
+        let chosen = start_scanning(port, player, cancel).await;
+        drop(announcer);
+        let Some(chosen) = chosen else { return false };
+        let ok = tauri::async_runtime::spawn_blocking(move || crate::lan::is_local(chosen)).await.unwrap_or(false);
+        if ok {
+            log::info!("房间使用本机游戏的端口 {chosen}");
+            return false;
+        }
+        // 选中了别人的游戏：关掉房间重新扫描
+        log::warn!("陶瓦选中了不在本机的游戏（端口 {chosen}），第 {attempt} 次重试");
+        with_job(|job| {
+            job.conflict.retries = attempt;
+            if !job.conflict.foreign.iter().any(|f| f.port == chosen) {
+                job.conflict.foreign.push(ForeignGame { address: "局域网".into(), port: chosen });
+            }
+        });
+        idle(port).await;
+        tokio::time::sleep(Duration::from_millis(300 + 200 * u64::from(attempt))).await;
+    }
+    true
 }
 
 /// 房客：输入房间号加入
@@ -337,6 +523,9 @@ pub async fn multiplayer_join(app: AppHandle, room: String, player: Option<Strin
 /// 离开房间或关闭房间
 #[tauri::command]
 pub async fn multiplayer_leave() -> AppResult<()> {
+    if let Some(job) = HOST.lock().ok().and_then(|mut j| j.take()) {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
     if let Some(port) = port() {
         idle(port).await;
     }
@@ -416,6 +605,8 @@ pub struct Diagnosis {
     pub port_blocked: bool,
     /// 房主的游戏端口
     pub port: Option<u16>,
+    /// 创建房间时局域网里有其他电脑也开放了游戏
+    pub lan_conflict: Option<LanConflict>,
 }
 
 /// 从陶瓦日志找出加入失败的具体原因
@@ -432,13 +623,15 @@ pub fn diagnose(log: &str) -> Diagnosis {
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|p| p.parse().ok());
-    Diagnosis { port_blocked: true, port }
+    Diagnosis { port_blocked: true, port, lan_conflict: None }
 }
 
 /// 分析最近一次联机失败的原因
 #[tauri::command]
 pub async fn multiplayer_diagnose() -> AppResult<Diagnosis> {
-    Ok(log_text().await.map(|log| diagnose(&log)).unwrap_or_default())
+    let mut d = log_text().await.map(|log| diagnose(&log)).unwrap_or_default();
+    d.lan_conflict = with_job(|job| job.conflict.clone()).filter(|c| !c.foreign.is_empty());
+    Ok(d)
 }
 
 // ───────────── 连接方式 ─────────────
@@ -692,6 +885,55 @@ mod tests {
             assert_eq!(multiplayer_diagnose().await.unwrap(), Diagnosis::default());
             // 没有加入房间时没有连接信息
             assert_eq!(multiplayer_link().await.unwrap(), None);
+
+            // 复现用户遇到的情况：局域网里另一台电脑（服务器）在广播端口 A，本机的游戏在端口 B。
+            // 陶瓦自己扫描会用先听到的广播；启动器应当让房间用本机的游戏。
+            if crate::lan::Listener::open().is_ok() {
+                let game = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let local = game.local_addr().unwrap().port();
+                std::thread::spawn(move || {
+                    // 回应陶瓦的检测：收到 0xFE 回 0xFF
+                    for mut s in game.incoming().flatten() {
+                        use std::io::{Read, Write};
+                        let mut b = [0u8; 1];
+                        if s.read(&mut b).is_ok() && b[0] == 0xFE {
+                            let _ = s.write_all(&[0xFF]);
+                        }
+                    }
+                });
+                let foreign = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+                let stop = Arc::new(AtomicBool::new(false));
+                for (motd, p, offset) in [("服务器", foreign, 0u64), ("本机的世界", local, 700)] {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(offset));
+                        while !stop.load(Ordering::Relaxed) {
+                            let a = crate::lan::announce(motd, p).unwrap();
+                            std::thread::sleep(Duration::from_millis(40));
+                            drop(a);
+                            std::thread::sleep(Duration::from_millis(1460));
+                        }
+                    });
+                }
+                for manual in [None, Some(local)] {
+                    multiplayer_leave().await.unwrap();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    *HOST.lock().unwrap() = Some(HostJob { cancel: cancel.clone(), working: true, failed: false, conflict: LanConflict::default() });
+                    let failed = run_host(port, "测试", manual, &cancel).await;
+                    assert!(!failed, "{manual:?}");
+                    let state: Value = serde_json::from_str(&request(port, "/state", &[]).await.unwrap().1).unwrap();
+                    let room = state["room"].as_str().unwrap_or_default().to_string();
+                    let chosen = chosen_port(&log_text().await.unwrap(), &room);
+                    assert_eq!(chosen, Some(local), "房间应当使用本机的游戏 {manual:?}");
+                    let conflict = with_job(|j| j.conflict.clone()).unwrap();
+                    assert_eq!(conflict.local_port, Some(local));
+                    if manual.is_none() {
+                        assert!(conflict.foreign.iter().any(|f| f.port == foreign), "{conflict:?}");
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+                multiplayer_leave().await.unwrap();
+            }
         });
         shutdown();
         let status = (0..50).find_map(|_| {
@@ -703,6 +945,16 @@ mod tests {
     }
 
     #[test]
+    fn chosen_port_is_read_from_the_log_of_this_room() {
+        // 摘自真实日志：陶瓦选中了局域网服务器的 25677
+        let log = "[State]: Switch to AppState::HostStarting { code: \"U/WDMW-70CU-EFXB-SMNH\", port: 25677 }\n\
+            [State]: Switch to AppState::HostStarting { code: \"U/B90D-BEKP-8ZAW-1E4S\", port: 25565 }\n";
+        assert_eq!(chosen_port(log, "U/WDMW-70CU-EFXB-SMNH"), Some(25677));
+        assert_eq!(chosen_port(log, "U/B90D-BEKP-8ZAW-1E4S"), Some(25565));
+        assert_eq!(chosen_port(log, "U/AAAA-AAAA-AAAA-AAAA"), None);
+    }
+
+    #[test]
     fn diagnosis_finds_the_blocked_port_in_the_last_attempt() {
         // 摘自真实日志：Windows 上 UDP / IPv6 转发被拒绝（os error 10013）
         let failed = "[Core]: Connecting to room, code=U/BCXP-MTR9-XHGJ-ET72\n\
@@ -711,7 +963,7 @@ mod tests {
             [EasyTier CLI]: Cannot adding port-forward rules: [::]:61823 -> 10.144.144.1:61823 (udp)\n\
             [RoomExperiment]: Cannot create a port-forward 61823 -> 61823 for MC Connection.\n\
             [State]: Switch to AppState::Exception { kind: GuestEasytierCrash }\n";
-        assert_eq!(diagnose(failed), Diagnosis { port_blocked: true, port: Some(61823) });
+        assert_eq!(diagnose(failed), Diagnosis { port_blocked: true, port: Some(61823), lan_conflict: None });
         // 之后又成功加入了一次：以最后一次为准
         let later = format!("{failed}[Core]: Connecting to room, code=U/AAAA-AAAA-AAAA-AAAA\n[State]: Switch to AppState::GuestOk\n");
         assert_eq!(diagnose(&later), Diagnosis::default());
