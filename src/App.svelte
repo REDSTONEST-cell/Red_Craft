@@ -100,14 +100,17 @@
   });
 
   // 直接显示在背景上的文字（标题栏、主页标题等）用白字还是黑字；自动时按背景实际显示的明暗选择。
-  $effect(() => {
+  // 毛玻璃的颜色为「跟随背景」时也按这个结果选择（白字配黑色玻璃、黑字配白色玻璃），全部文字的颜色保持一致。
+  const bgText = $derived.by(() => {
     const mode = app.settings?.textColor ?? "auto";
     const theme = app.settings?.theme ?? "system";
     const dark = theme === "dark" || (theme === "system" && systemDark);
-    const text = mode === "light" || mode === "dark"
+    return mode === "light" || mode === "dark"
       ? mode
       : textOnBackground(background.luminance, background.preview ?? background.saved, dark);
-    document.documentElement.dataset.bgText = text;
+  });
+  $effect(() => {
+    document.documentElement.dataset.bgText = bgText;
   });
 
   // 主题与主题色
@@ -127,7 +130,7 @@
     root.style.setProperty("--glass-blur-px", `${blur}px`);
     // 「跟随背景」：按背景实际显示的明暗在白色 / 黑色玻璃之间切换
     const tint = s?.glassColor === "auto"
-      ? glassOnBackground(background.luminance, background.preview ?? background.saved, dark)
+      ? glassOnBackground(bgText, !!(background.preview ?? background.saved).selection && !background.error, dark)
       : s?.glassColor;
     if (tint && /^#[0-9a-f]{6}$/i.test(tint)) {
       root.setAttribute("data-glass-tint", "");

@@ -197,12 +197,18 @@ test('text over the background follows how bright the background actually looks'
   assert.equal(textOnBackground(null, full, false), 'light');
 });
 
-test('glass colour follows the background: white glass on bright, black glass on dark', async () => {
-  const { glassOnBackground, defaults, GLASS_LIGHT, GLASS_DARK } = await backgroundModule();
+test('glass colour follows the text colour on the background', async () => {
+  const { glassOnBackground, textOnBackground, defaults, GLASS_LIGHT, GLASS_DARK } = await backgroundModule();
   const full = { ...defaults(), brightness: 1, backgroundOpacity: 1, overlayOpacity: 0 };
-  assert.equal(glassOnBackground(0.95, full, false), GLASS_LIGHT);
-  assert.equal(glassOnBackground(0.1, full, false), GLASS_DARK);
+  // 自动：亮背景黑字配白色玻璃，暗背景白字配黑色玻璃
+  assert.equal(glassOnBackground(textOnBackground(0.95, full, false), true, false), GLASS_LIGHT);
+  assert.equal(glassOnBackground(textOnBackground(0.1, full, false), true, false), GLASS_DARK);
+  // 手动选白字：即使亮色主题也用黑色玻璃，所有文字都是白色
+  assert.equal(glassOnBackground('light', true, false), GLASS_DARK);
+  assert.equal(glassOnBackground('dark', true, true), GLASS_LIGHT);
+  // 测不出亮度（如动态壁纸没有静态画面）：与白字一致，用黑色玻璃，不再按主题选成白色玻璃
+  assert.equal(glassOnBackground(textOnBackground(null, full, false), true, false), GLASS_DARK);
   // 没有背景时按主题深浅
-  assert.equal(glassOnBackground(null, full, false), GLASS_LIGHT);
-  assert.equal(glassOnBackground(null, full, true), GLASS_DARK);
+  assert.equal(glassOnBackground('light', false, false), GLASS_LIGHT);
+  assert.equal(glassOnBackground('light', false, true), GLASS_DARK);
 });

@@ -892,6 +892,22 @@ textarea.input {
   border: 1px solid var(--glass-edge);
 }
 
+/* 启动页的快捷切换版本也是玻璃控件，文字与下拉菜单跟随玻璃颜色。 */
+:root[data-corner="glass"][data-glass-tint] .launch-home .switch {
+  --card: var(--glass-tint);
+  --paper: color-mix(in srgb, var(--glass-tint-ink) 7%, var(--glass-tint));
+  --paper-2: color-mix(in srgb, var(--glass-tint-ink) 13%, var(--glass-tint));
+  --ink: var(--glass-tint-ink);
+  --ink-2: var(--glass-tint-ink);
+  --muted: var(--glass-tint-ink);
+  --control-ink: var(--glass-tint-ink);
+  --control-ink-2: var(--glass-tint-ink);
+  --control-muted: var(--glass-tint-ink);
+  --glass-control: var(--glass);
+  --glass-strong: color-mix(in srgb, var(--glass-tint) var(--glass-strong-pct, 38%), transparent);
+  color: var(--ink);
+}
+
 /* 壁纸直接透过启动页；对比度只加在字形和交互控件上。 */
 :root[data-corner="glass"].has-background .launch-home {
   background: transparent;
